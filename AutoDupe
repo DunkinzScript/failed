@@ -1,0 +1,1398 @@
+-- DunkinzHub (visual only: numbers and popups change on your own screen)
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Remove an older copy if the script runs twice
+local old = playerGui:FindFirstChild("DunkinzHub")
+if old then old:Destroy() end
+pcall(function() RunService:UnbindFromRenderStep("DunkinzGems") end)
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "DunkinzHub"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 1000
+gui.Parent = playerGui
+
+----------------------------------------------------------------
+-- Helpers
+----------------------------------------------------------------
+local rgbStrokes, rgbTexts = {}, {}
+
+local function corner(obj, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r)
+	c.Parent = obj
+end
+
+local function stroke(obj, thickness, rgb)
+	local s = Instance.new("UIStroke")
+	s.Thickness = thickness
+	s.Color = Color3.fromRGB(60, 60, 90)
+	s.Parent = obj
+	if rgb then table.insert(rgbStrokes, s) end
+	return s
+end
+
+local function commas(n)
+	local s = tostring(math.floor(n))
+	local f
+	repeat
+		s, f = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+	until f == 0
+	return s
+end
+
+local function label(parent, text, y, h, size, color, font)
+	local l = Instance.new("TextLabel")
+	l.Size = UDim2.new(1, -24, 0, h)
+	l.Position = UDim2.fromOffset(12, y)
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.TextSize = size
+	l.TextColor3 = color or Color3.new(1, 1, 1)
+	l.Font = font or Enum.Font.GothamBold
+	l.Parent = parent
+	return l
+end
+
+local function button(parent, text, x, y, w, h, size)
+	local b = Instance.new("TextButton")
+	b.Size = UDim2.fromOffset(w, h)
+	b.Position = UDim2.fromOffset(x, y)
+	b.BackgroundColor3 = Color3.fromRGB(30, 30, 55)
+	b.Text = text
+	b.TextColor3 = Color3.fromRGB(210, 200, 255)
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = size or 14
+	b.AutoButtonColor = true
+	b.Parent = parent
+	corner(b, 10)
+	return b
+end
+
+local function makeDraggable(handle, target, onClick)
+	local dragging, startPos, startUDim, moved = false, nil, nil, 0
+	handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			moved = 0
+			startPos = input.Position
+			startUDim = target.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					if dragging and moved < 8 and onClick then onClick() end
+					dragging = false
+				end
+			end)
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startPos
+			moved = math.max(moved, d.Magnitude)
+			target.Position = UDim2.new(
+				startUDim.X.Scale, startUDim.X.Offset + d.X,
+				startUDim.Y.Scale, startUDim.Y.Offset + d.Y
+			)
+		end
+	end)
+end
+
+local function sprite(parent, rows, color, px, x, y)
+	local f = Instance.new("Frame")
+	f.Size = UDim2.fromOffset(#rows[1] * px, #rows * px)
+	f.Position = UDim2.fromOffset(x, y)
+	f.BackgroundTransparency = 1
+	f.Parent = parent
+	for r, row in ipairs(rows) do
+		for c = 1, #row do
+			if row:sub(c, c) == "1" then
+				local p = Instance.new("Frame")
+				p.Size = UDim2.fromOffset(px, px)
+				p.Position = UDim2.fromOffset((c - 1) * px, (r - 1) * px)
+				p.BackgroundColor3 = color
+				p.BorderSizePixel = 0
+				p.Parent = f
+			end
+		end
+	end
+	return f
+end
+
+local starRows = { "0001000", "0001000", "1111111", "0111110", "0011100", "0110110", "1100011" }
+local starColor = Color3.fromRGB(255, 215, 70)
+
+----------------------------------------------------------------
+-- Shared state
+----------------------------------------------------------------
+local palette = {
+	Color3.fromRGB(255, 120, 200),
+	Color3.fromRGB(120, 200, 255),
+	Color3.fromRGB(255, 230, 120),
+	Color3.fromRGB(180, 140, 255),
+}
+local rolls = 0
+local eggMode = "RANDOM"
+local session = 0
+local startTime = os.clock()
+
+----------------------------------------------------------------
+-- Real game art: slots, scanning, picking, copying
+----------------------------------------------------------------
+local slotDefs = {
+	crest = {
+		{ id = "secret", name = "SECRET CREST", keys = { "secretcrest", "crestsecret" } },
+	},
+	summon = {
+		{ id = "soulking", name = "SOUL KING", keys = { "soulking" } },
+		{ id = "hero1", name = "NUMBER ONE HERO", keys = { "numberonehero", "number1hero" } },
+	},
+	egg = {
+		{ id = "dragon", name = "WISH DRAGON", keys = { "wishdragon" }, exclude = { "shiny" } },
+		{ id = "dragonShiny", name = "SHINY WISH DRAGON", keys = { "shinywishdragon", "wishdragonshiny" }, shiny = true, fallback = "dragon" },
+	},
+}
+local allSlots, slotById = {}, {}
+for key, list in pairs(slotDefs) do
+	for _, s in ipairs(list) do
+		s.module = key
+		table.insert(allSlots, s)
+		slotById[s.id] = s
+	end
+end
+
+local function norm(s)
+	return (tostring(s):lower():gsub("[^%w]", ""))
+end
+
+local function safeClone(obj)
+	local ok, c = pcall(function()
+		local prev = obj.Archivable
+		obj.Archivable = true
+		local cl = obj:Clone()
+		obj.Archivable = prev
+		return cl
+	end)
+	if ok then return c end
+	return nil
+end
+
+-- Remove game scripts from copies and make copied buttons do nothing
+local function prepClone(root)
+	if root:IsA("GuiButton") then
+		pcall(function() root.Interactable = false end)
+	end
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("LuaSourceContainer") then
+			d:Destroy()
+		elseif d:IsA("GuiButton") then
+			pcall(function() d.Interactable = false end)
+		end
+	end
+end
+
+local function hasLayout(p)
+	return p:FindFirstChildWhichIsA("UIGridLayout") or p:FindFirstChildWhichIsA("UIListLayout")
+		or p:FindFirstChildWhichIsA("UIPageLayout") or p:FindFirstChildWhichIsA("UITableLayout")
+end
+
+-- Climb from a small piece (icon or text) up to the whole card
+local function climbCard(o)
+	local screen = gui.AbsoluteSize
+	while true do
+		local p = o.Parent
+		if not p or not p:IsA("GuiObject") then break end
+		if hasLayout(p) then break end
+		local s = p.AbsoluteSize
+		if s.X > screen.X * 0.3 or s.Y > screen.Y * 0.45 then break end
+		o = p
+	end
+	return o
+end
+
+local function capture(slot, obj, how)
+	if obj:IsA("GuiObject") then
+		local c = safeClone(obj)
+		if not c then return false end
+		prepClone(c)
+		local w, h = obj.AbsoluteSize.X, obj.AbsoluteSize.Y
+		if w < 8 or h < 8 then
+			w, h = obj.Size.X.Offset, obj.Size.Y.Offset
+			if w < 8 or h < 8 then w, h = 140, 140 end
+		end
+		slot.art = { kind = "gui", inst = c, w = w, h = h }
+	elseif obj:IsA("Model") then
+		local c = safeClone(obj)
+		if not c then return false end
+		prepClone(c)
+		slot.art = { kind = "model", inst = c }
+	else
+		return false
+	end
+	slot.how = how
+	return true
+end
+
+-- Builds a copy of the slot's real art inside a parent frame
+local function buildArt(slot, parent, box)
+	local src, tinted = slot.art, false
+	if not src and slot.fallback then
+		local fb = slotById[slot.fallback]
+		if fb and fb.art then src, tinted = fb.art, true end
+	end
+	if not src then return nil end
+
+	local holder
+	if src.kind == "gui" then
+		local c = src.inst:Clone()
+		c.AnchorPoint = Vector2.new(0.5, 0.5)
+		c.Position = UDim2.fromScale(0.5, 0.5)
+		c.Size = UDim2.fromOffset(src.w, src.h)
+		c.Rotation = 0
+		c.Visible = true
+		c.ZIndex = 5
+		local sc = Instance.new("UIScale")
+		sc.Scale = math.clamp(math.min(box / src.w, box / src.h), 0.15, 3)
+		sc.Parent = c
+		c.Parent = parent
+		holder = c
+	else
+		local vp = Instance.new("ViewportFrame")
+		vp.Size = UDim2.fromOffset(box, box)
+		vp.AnchorPoint = Vector2.new(0.5, 0.5)
+		vp.Position = UDim2.fromScale(0.5, 0.5)
+		vp.BackgroundTransparency = 1
+		vp.ZIndex = 5
+		local m = src.inst:Clone()
+		m.Parent = vp
+		local cam = Instance.new("Camera")
+		cam.Parent = vp
+		vp.CurrentCamera = cam
+		local cf, size = m:GetBoundingBox()
+		local dist = math.max(size.X, size.Y, size.Z) * 1.5 + 2
+		cam.CFrame = CFrame.lookAt(cf.Position + cf.LookVector * dist, cf.Position)
+		vp.Parent = parent
+		holder = vp
+	end
+
+	if tinted then
+		local gold = Color3.fromRGB(255, 215, 70)
+		local function tint(d)
+			if d:IsA("ImageLabel") or d:IsA("ImageButton") then
+				d.ImageColor3 = d.ImageColor3:Lerp(gold, 0.4)
+			end
+		end
+		tint(holder)
+		for _, d in ipairs(holder:GetDescendants()) do tint(d) end
+	end
+	return holder
+end
+
+-- Scan the game's UI and storage for the real cards and models
+local scanning = false
+local function scanArt()
+	if scanning then return end
+	scanning = true
+	local best, count = {}, 0
+
+	local function matchScore(slot, str)
+		local n = norm(str)
+		if n == "" or #n > 40 then return 0 end
+		for _, ex in ipairs(slot.exclude or {}) do
+			if n:find(ex, 1, true) then return 0 end
+		end
+		for _, k in ipairs(slot.keys) do
+			if n == k then return 2 end
+			if n:find(k, 1, true) then return 1 end
+		end
+		return 0
+	end
+	local function consider(slot, score, obj, via)
+		if score <= 0 then return end
+		local cur = best[slot]
+		if not cur or score > cur.score then
+			best[slot] = { score = score, obj = obj, via = via }
+		end
+	end
+
+	for _, root in ipairs({ playerGui, ReplicatedStorage }) do
+		for _, o in ipairs(root:GetDescendants()) do
+			count += 1
+			if count % 1500 == 0 then task.wait() end
+			if not (root == playerGui and o:IsDescendantOf(gui)) then
+				for _, slot in ipairs(allSlots) do
+					if slot.how ~= "picked" then
+						if o:IsA("GuiObject") then
+							consider(slot, matchScore(slot, o.Name), o, "gui")
+							if o:IsA("TextLabel") or o:IsA("TextButton") then
+								consider(slot, matchScore(slot, o.Text), o, "gui")
+							end
+						elseif o:IsA("Model") and root == ReplicatedStorage then
+							consider(slot, matchScore(slot, o.Name) * 0.5, o, "model")
+						end
+					end
+				end
+			end
+		end
+	end
+
+	for slot, b in pairs(best) do
+		local obj = b.obj
+		if obj.Parent and slot.how ~= "picked" then
+			if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+				obj = climbCard(obj)
+			end
+			capture(slot, obj, "auto")
+		end
+	end
+	scanning = false
+end
+
+local updateArtLabels = function() end
+
+----------------------------------------------------------------
+-- Reveal popup (uses the real art when available)
+----------------------------------------------------------------
+local function reveal(key)
+	rolls += 1
+	local list, title, sub
+	if key == "crest" then
+		title, sub, list = "SECRET CREST!", "Rarest crest rolled", { slotById.secret }
+	elseif key == "summon" then
+		title, sub, list = "SUMMON COMPLETE!", "Legendary pull", { slotById.soulking, slotById.hero1 }
+	else
+		local shiny = eggMode == "SHINY" or (eggMode == "RANDOM" and math.random() < 0.5)
+		if shiny then
+			title, sub, list = "SHINY WISH DRAGON!", "Shiny pet hatched", { slotById.dragonShiny }
+		else
+			title, sub, list = "WISH DRAGON!", "Pet hatched", { slotById.dragon }
+		end
+	end
+
+	local colW = 190
+	local cardW = math.max(320, #list * colW + 40)
+	local cardH = 300
+
+	local overlay = Instance.new("TextButton")
+	overlay.Size = UDim2.fromScale(1, 1)
+	overlay.BackgroundColor3 = Color3.new(0, 0, 0)
+	overlay.BackgroundTransparency = 0.45
+	overlay.Text = ""
+	overlay.AutoButtonColor = false
+	overlay.ZIndex = 50
+	overlay.Parent = gui
+
+	local card = Instance.new("Frame")
+	card.Size = UDim2.fromOffset(cardW, cardH)
+	card.AnchorPoint = Vector2.new(0.5, 0.5)
+	card.Position = UDim2.fromScale(0.5, 0.5)
+	card.BackgroundColor3 = Color3.new(1, 1, 1)
+	card.BorderSizePixel = 0
+	card.Parent = overlay
+	corner(card, 18)
+	stroke(card, 4, true)
+	local grad = Instance.new("UIGradient")
+	grad.Rotation = 90
+	grad.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(16, 14, 40)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(50, 20, 80)),
+	})
+	grad.Parent = card
+
+	local scale = Instance.new("UIScale")
+	scale.Scale = 0.3
+	scale.Parent = card
+	local fitScale = math.min(1, gui.AbsoluteSize.X * 0.92 / cardW, gui.AbsoluteSize.Y * 0.92 / cardH)
+	TweenService:Create(scale, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Scale = fitScale,
+	}):Play()
+
+	local t = label(card, title, 12, 34, 26, nil, Enum.Font.GothamBlack)
+	table.insert(rgbTexts, t)
+	label(card, sub, 48, 18, 14, Color3.fromRGB(190, 170, 255), Enum.Font.Gotham)
+
+	local startX = (cardW - #list * colW) / 2
+	for i, slot in ipairs(list) do
+		local col = Instance.new("Frame")
+		col.Size = UDim2.fromOffset(colW, 210)
+		col.Position = UDim2.fromOffset(startX + (i - 1) * colW, 76)
+		col.BackgroundTransparency = 1
+		col.Parent = card
+
+		local float = Instance.new("Frame")
+		float.Size = UDim2.fromOffset(164, 164)
+		float.AnchorPoint = Vector2.new(0.5, 0)
+		float.Position = UDim2.fromOffset(colW / 2, 0)
+		float.BackgroundColor3 = Color3.fromRGB(10, 8, 26)
+		float.Parent = col
+		corner(float, 14)
+		stroke(float, 3, true)
+
+		local art = buildArt(slot, float, 150)
+		if not art then
+			local q = Instance.new("TextLabel")
+			q.Size = UDim2.fromScale(1, 1)
+			q.BackgroundTransparency = 1
+			q.Text = "?\nNO ART SET"
+			q.TextColor3 = Color3.fromRGB(160, 150, 200)
+			q.Font = Enum.Font.GothamBlack
+			q.TextSize = 18
+			q.Parent = float
+		end
+
+		if slot.shiny then
+			for _ = 1, 10 do
+				task.spawn(function()
+					while overlay.Parent do
+						local sp = Instance.new("Frame")
+						sp.Size = UDim2.fromOffset(6, 6)
+						sp.Rotation = 45
+						sp.Position = UDim2.fromOffset(math.random(6, 150), math.random(6, 150))
+						sp.BackgroundColor3 = Color3.fromRGB(255, 235, 130)
+						sp.BorderSizePixel = 0
+						sp.ZIndex = 8
+						sp.Parent = float
+						TweenService:Create(sp, TweenInfo.new(0.7), {
+							BackgroundTransparency = 1,
+							Size = UDim2.fromOffset(12, 12),
+						}):Play()
+						task.delay(0.8, function() sp:Destroy() end)
+						task.wait(0.35 + math.random() * 0.5)
+					end
+				end)
+			end
+		end
+
+		TweenService:Create(float, TweenInfo.new(0.6, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true), {
+			Position = UDim2.fromOffset(colW / 2, -8),
+		}):Play()
+
+		local nm = Instance.new("TextLabel")
+		nm.Size = UDim2.fromOffset(colW, 22)
+		nm.Position = UDim2.fromOffset(0, 176)
+		nm.BackgroundTransparency = 1
+		nm.Text = slot.name
+		nm.TextColor3 = Color3.new(1, 1, 1)
+		nm.Font = Enum.Font.GothamBlack
+		nm.TextSize = 14
+		nm.Parent = col
+	end
+
+	label(card, "TAP TO CLOSE", 276, 16, 11, Color3.fromRGB(140, 140, 180), Enum.Font.Gotham)
+
+	for _ = 1, 36 do
+		local p = Instance.new("Frame")
+		local sz = math.random(5, 10)
+		p.Size = UDim2.fromOffset(sz, sz)
+		p.AnchorPoint = Vector2.new(0.5, 0.5)
+		p.Position = UDim2.fromScale(0.5, 0.5)
+		p.BackgroundColor3 = palette[math.random(#palette)]
+		p.BorderSizePixel = 0
+		p.Parent = overlay
+		TweenService:Create(p, TweenInfo.new(0.9, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+			Position = UDim2.fromScale(0.1 + math.random() * 0.8, 0.05 + math.random() * 0.9),
+			BackgroundTransparency = 1,
+		}):Play()
+	end
+
+	local function close()
+		if overlay.Parent then overlay:Destroy() end
+	end
+	overlay.MouseButton1Click:Connect(close)
+	task.delay(4, close)
+end
+
+----------------------------------------------------------------
+-- Main window
+----------------------------------------------------------------
+local main = Instance.new("Frame")
+main.Size = UDim2.fromOffset(480, 360)
+main.AnchorPoint = Vector2.new(0.5, 0.5)
+main.Position = UDim2.fromScale(0.5, 0.52)
+main.BackgroundColor3 = Color3.new(1, 1, 1)
+main.BorderSizePixel = 0
+main.ClipsDescendants = true
+main.Visible = false
+main.Parent = gui
+corner(main, 18)
+stroke(main, 3, true)
+
+local bgGrad = Instance.new("UIGradient")
+bgGrad.Rotation = 90
+bgGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 12, 28)),
+	ColorSequenceKeypoint.new(1, Color3.fromRGB(32, 14, 52)),
+})
+bgGrad.Parent = main
+
+local uiScale = Instance.new("UIScale")
+uiScale.Parent = main
+local baseScale = 1
+local function fit()
+	local s = gui.AbsoluteSize
+	baseScale = math.clamp(math.min(s.Y * 0.88 / 360, s.X * 0.92 / 480), 0.5, 1.2)
+	if main.Visible then uiScale.Scale = baseScale end
+end
+fit()
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(fit)
+
+-- Floating particles
+local fx = Instance.new("Frame")
+fx.Size = UDim2.fromScale(1, 1)
+fx.BackgroundTransparency = 1
+fx.ClipsDescendants = true
+fx.ZIndex = 0
+fx.Parent = main
+for i = 1, 18 do
+	task.spawn(function()
+		local size = math.random(3, 6)
+		local p = Instance.new("Frame")
+		p.Size = UDim2.fromOffset(size, size)
+		p.BackgroundColor3 = palette[math.random(#palette)]
+		p.BackgroundTransparency = 0.6
+		p.BorderSizePixel = 0
+		p.ZIndex = 0
+		p.Parent = fx
+		task.wait(math.random() * 4)
+		while p.Parent do
+			local x = math.random()
+			p.Position = UDim2.fromScale(x, 1.05)
+			local tw = TweenService:Create(
+				p,
+				TweenInfo.new(math.random(40, 80) / 10, Enum.EasingStyle.Linear),
+				{ Position = UDim2.fromScale(x, -0.05) }
+			)
+			tw:Play()
+			tw.Completed:Wait()
+		end
+	end)
+end
+
+-- Header
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 58)
+header.BackgroundTransparency = 1
+header.Active = true
+header.Parent = main
+makeDraggable(header, main)
+
+sprite(main, starRows, starColor, 3, 14, 16)
+
+local title = label(main, "DUNKINZHUB", 8, 30, 24, nil, Enum.Font.GothamBlack)
+title.Position = UDim2.fromOffset(44, 8)
+title.Size = UDim2.fromOffset(300, 30)
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.TextColor3 = Color3.new(1, 1, 1)
+local titleGrad = Instance.new("UIGradient")
+titleGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0, Color3.fromHSV(0, 0.75, 1)),
+	ColorSequenceKeypoint.new(0.2, Color3.fromHSV(0.2, 0.75, 1)),
+	ColorSequenceKeypoint.new(0.4, Color3.fromHSV(0.4, 0.75, 1)),
+	ColorSequenceKeypoint.new(0.6, Color3.fromHSV(0.6, 0.75, 1)),
+	ColorSequenceKeypoint.new(0.8, Color3.fromHSV(0.8, 0.75, 1)),
+	ColorSequenceKeypoint.new(1, Color3.fromHSV(1, 0.75, 1)),
+})
+titleGrad.Parent = title
+
+local subtitle = label(main, "ANIME PIXEL LEGENDS", 38, 14, 11, Color3.fromRGB(170, 150, 255))
+subtitle.Position = UDim2.fromOffset(44, 38)
+subtitle.Size = UDim2.fromOffset(300, 14)
+subtitle.TextXAlignment = Enum.TextXAlignment.Left
+
+local closeBtn = button(main, "X", 446, 8, 26, 26, 14)
+closeBtn.ZIndex = 3
+
+local divider = Instance.new("Frame")
+divider.Size = UDim2.new(1, -24, 0, 2)
+divider.Position = UDim2.fromOffset(12, 58)
+divider.BackgroundColor3 = Color3.fromRGB(60, 60, 95)
+divider.BorderSizePixel = 0
+divider.Parent = main
+
+local footer = label(main, "MADE BY DUNKINZSCRIPT", 334, 20, 13, nil, Enum.Font.GothamBlack)
+table.insert(rgbTexts, footer)
+
+-- Sidebar tabs and pages
+local pages, tabBtns = {}, {}
+local selectedTab = "HOME"
+local tabList = {
+	{ "HOME", "HOME" },
+	{ "GEMS", "GEMS" },
+	{ "CREST", "CRESTS LUCK" },
+	{ "SUMMON", "SUMMON LUCK" },
+	{ "EGG", "EGG LUCK" },
+}
+
+local function newPage()
+	local p = Instance.new("Frame")
+	p.Size = UDim2.fromOffset(336, 262)
+	p.Position = UDim2.fromOffset(132, 64)
+	p.BackgroundTransparency = 1
+	p.Visible = false
+	p.Parent = main
+	return p
+end
+
+local function showPage(key)
+	selectedTab = key
+	for k, p in pairs(pages) do p.Visible = (k == key) end
+end
+
+for i, tb in ipairs(tabList) do
+	local b = button(main, tb[2], 12, 68 + (i - 1) * 44, 108, 38, 12)
+	b.Font = Enum.Font.GothamBlack
+	tabBtns[tb[1]] = b
+	b.MouseButton1Click:Connect(function() showPage(tb[1]) end)
+end
+
+local toggles = {}
+local function toggleBtn(parent, name, x, y, w, h)
+	local b = button(parent, name .. " : OFF", x, y, w, h, 15)
+	b.Font = Enum.Font.GothamBlack
+	b.BackgroundColor3 = Color3.fromRGB(45, 45, 70)
+	b.TextColor3 = Color3.new(1, 1, 1)
+	local t = { btn = b, name = name, on = false }
+	table.insert(toggles, t)
+	return t
+end
+
+local function refreshToggle(t)
+	t.btn.Text = t.name .. " : " .. (t.on and "ON" or "OFF")
+	if not t.on then t.btn.BackgroundColor3 = Color3.fromRGB(45, 45, 70) end
+end
+
+local refreshHome = function() end
+local startPicking = function() end
+
+-- DZ badge (movable open/close circle)
+local badge = Instance.new("TextLabel")
+badge.Size = UDim2.fromOffset(50, 50)
+badge.Position = UDim2.new(0, 16, 0.5, 0)
+badge.AnchorPoint = Vector2.new(0, 0.5)
+badge.BackgroundColor3 = Color3.fromRGB(10, 10, 18)
+badge.Text = "DZ"
+badge.Font = Enum.Font.GothamBlack
+badge.TextSize = 20
+badge.TextColor3 = Color3.new(1, 1, 1)
+badge.Active = true
+badge.Visible = false
+badge.Parent = gui
+corner(badge, 25)
+stroke(badge, 3, true)
+table.insert(rgbTexts, badge)
+
+----------------------------------------------------------------
+-- HOME page
+----------------------------------------------------------------
+local home = newPage()
+pages.HOME = home
+
+local welcome = label(home, "WELCOME, " .. string.upper(player.DisplayName), 0, 24, 17)
+table.insert(rgbTexts, welcome)
+
+local statusDots = {}
+local moduleNames = { "GEMS DUPE", "CREST LUCK", "SUMMON LUCK", "EGG LUCK" }
+for i, name in ipairs(moduleNames) do
+	local y = 32 + (i - 1) * 24
+	local n = Instance.new("TextLabel")
+	n.Size = UDim2.fromOffset(200, 20)
+	n.Position = UDim2.fromOffset(12, y)
+	n.BackgroundTransparency = 1
+	n.Text = name
+	n.TextXAlignment = Enum.TextXAlignment.Left
+	n.TextColor3 = Color3.new(1, 1, 1)
+	n.Font = Enum.Font.GothamBold
+	n.TextSize = 14
+	n.Parent = home
+	local st = Instance.new("TextLabel")
+	st.Size = UDim2.fromOffset(100, 20)
+	st.Position = UDim2.fromOffset(224, y)
+	st.BackgroundTransparency = 1
+	st.Text = "OFF"
+	st.TextXAlignment = Enum.TextXAlignment.Right
+	st.TextColor3 = Color3.fromRGB(255, 100, 110)
+	st.Font = Enum.Font.GothamBlack
+	st.TextSize = 14
+	st.Parent = home
+	statusDots[i] = st
+end
+
+local homeStats = label(home, "Uptime 00:00  |  Gems +0  |  Reveals 0", 132, 18, 12, Color3.fromRGB(150, 150, 190), Enum.Font.Gotham)
+local homeArtLbl = label(home, "Real art found: 0/5", 154, 18, 13, Color3.fromRGB(255, 230, 120), Enum.Font.GothamBold)
+local tipLbl = label(home, "", 176, 34, 13, Color3.fromRGB(190, 190, 255), Enum.Font.Gotham)
+tipLbl.TextWrapped = true
+label(home, "VISUAL ONLY", 212, 16, 12, Color3.fromRGB(255, 230, 120), Enum.Font.GothamBlack)
+local scanBtn = button(home, "SCAN GAME ART", 0, 232, 336, 28, 14)
+stroke(scanBtn, 2, true)
+
+pages.GEMS = gpage
+
+local amountBox = Instance.new("TextBox")
+amountBox.Size = UDim2.fromOffset(336, 32)
+amountBox.Position = UDim2.fromOffset(0, 0)
+amountBox.BackgroundColor3 = Color3.fromRGB(24, 24, 42)
+amountBox.Text = "20000"
+amountBox.PlaceholderText = "Amount"
+amountBox.TextColor3 = Color3.new(1, 1, 1)
+amountBox.Font = Enum.Font.GothamBold
+amountBox.TextSize = 19
+amountBox.ClearTextOnFocus = false
+amountBox.Parent = gpage
+corner(amountBox, 12)
+stroke(amountBox, 2, true)
+
+local presets = { { "1K", 1000 }, { "10K", 10000 }, { "100K", 100000 }, { "1M", 1000000 } }
+for i, pr in ipairs(presets) do
+	local c = button(gpage, pr[1], (i - 1) * 86, 38, 78, 24, 13)
+	c.MouseButton1Click:Connect(function() amountBox.Text = tostring(pr[2]) end)
+end
+
+local dupeToggle = toggleBtn(gpage, "DUPE GEMS", 0, 68, 164, 34)
+local autoToggle = toggleBtn(gpage, "AUTO ADD", 172, 68, 164, 34)
+
+local addNow = button(gpage, "ADD NOW", 0, 108, 106, 30, 13)
+local selectBtn = button(gpage, "SELECT LABEL", 115, 108, 106, 30, 12)
+local speedBtn = button(gpage, "SPEED 1x", 230, 108, 106, 30, 13)
+stroke(addNow, 2, true)
+stroke(selectBtn, 2, true)
+stroke(speedBtn, 2, true)
+
+local targetLbl = label(gpage, "Target: none (tap SELECT LABEL)", 144, 16, 12, Color3.fromRGB(170, 150, 255), Enum.Font.Gotham)
+local statusLbl = label(gpage, "Status: Idle", 162, 18, 14, Color3.fromRGB(110, 220, 150), Enum.Font.Gotham)
+
+local tickBack = Instance.new("Frame")
+tickBack.Size = UDim2.fromOffset(336, 6)
+tickBack.Position = UDim2.fromOffset(0, 186)
+tickBack.BackgroundColor3 = Color3.fromRGB(30, 30, 55)
+tickBack.BorderSizePixel = 0
+tickBack.Parent = gpage
+corner(tickBack, 3)
+local tickFill = Instance.new("Frame")
+tickFill.Size = UDim2.fromScale(0, 1)
+tickFill.BackgroundColor3 = Color3.fromRGB(120, 220, 255)
+tickFill.BorderSizePixel = 0
+tickFill.Parent = tickBack
+corner(tickFill, 3)
+local gemStats = label(gpage, "Session: +0", 198, 16, 12, Color3.fromRGB(150, 150, 190), Enum.Font.Gotham)
+
+-- Gem number logic
+local mults = { K = 1e3, M = 1e6, B = 1e9, T = 1e12 }
+local units = { { 1e12, "T" }, { 1e9, "B" }, { 1e6, "M" }, { 1e3, "K" } }
+
+local function parseNumber(text)
+	local clean = tostring(text):gsub("[,%s]", "")
+	local num, suf = clean:match("^([%d%.]+)([KMBTkmbt]?)$")
+	if not num or not tonumber(num) then return nil end
+	return tonumber(num) * (mults[suf:upper()] or 1), suf ~= ""
+end
+
+local targets, conns, realText = {}, {}, {}
+local base, extra, shownExtra, useSuffix = 0, 0, 0, false
+local desired = ""
+local tickTimer = 0
+local speeds = { 1, 2, 4 }
+local speedIdx = 1
+
+local function fmt(v)
+	v = math.floor(v)
+	if useSuffix then
+		for _, u in ipairs(units) do
+			if v >= u[1] then
+				local s = (string.format("%.2f", v / u[1]):gsub("%.?0+$", ""))
+				return s .. u[2]
+			end
+		end
+	end
+	return commas(v)
+end
+
+local function setStatus(text) statusLbl.Text = "Status: " .. text end
+
+local function getAmount()
+	local n = tonumber((amountBox.Text:gsub(",", "")))
+	if n and n > 0 then return math.floor(n) end
+	return nil
+end
+
+local function updateAutoStatus()
+	if dupeToggle.on and autoToggle.on then
+		setStatus("Auto adding: " .. commas((getAmount() or 0) * speeds[speedIdx]) .. "/s")
+	end
+end
+
+local function popup(text)
+	local p = Instance.new("TextLabel")
+	p.Size = UDim2.fromOffset(200, 22)
+	p.AnchorPoint = Vector2.new(0.5, 0.5)
+	p.Position = UDim2.fromOffset(268, 150)
+	p.BackgroundTransparency = 1
+	p.Text = text
+	p.TextColor3 = Color3.fromRGB(120, 230, 255)
+	p.Font = Enum.Font.GothamBlack
+	p.TextSize = 18
+	p.ZIndex = 10
+	p.Parent = main
+	TweenService:Create(p, TweenInfo.new(0.9, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Position = UDim2.fromOffset(268, 112),
+		TextTransparency = 1,
+	}):Play()
+	task.delay(1, function() p:Destroy() end)
+end
+
+local function applyText(str)
+	for _, t in ipairs(targets) do
+		if t.Parent and t.Text ~= str then t.Text = str end
+	end
+end
+
+local function clearTargets()
+	for _, c in ipairs(conns) do c:Disconnect() end
+	conns, targets, realText = {}, {}, {}
+end
+
+local function setTarget(obj)
+	clearTargets()
+	table.insert(targets, obj)
+	for _, d in ipairs((obj.Parent or playerGui):GetDescendants()) do
+		if d ~= obj and d:IsA("TextLabel") and d.Text == obj.Text and not d:IsDescendantOf(gui) then
+			table.insert(targets, d)
+		end
+	end
+	for _, t in ipairs(targets) do
+		realText[t] = t.Text
+		table.insert(conns, t:GetPropertyChangedSignal("Text"):Connect(function()
+			if dupeToggle.on and desired ~= "" and t.Text ~= desired then
+				t.Text = desired
+			end
+		end))
+	end
+	local v, suf = parseNumber(obj.Text)
+	base, useSuffix = v or 0, suf or false
+	extra, shownExtra, desired = 0, 0, ""
+	targetLbl.Text = "Target: " .. obj.Name .. "  (" .. #targets .. " label" .. (#targets > 1 and "s" or "") .. ")"
+end
+
+local function addGems()
+	if #targets == 0 then
+		setStatus("Select the gem label first")
+		return false
+	end
+	local n = getAmount()
+	if not n then
+		setStatus("Enter a valid amount")
+	else
+		for _, t in ipairs(targets) do
+			if t.Parent and realText[t] then t.Text = realText[t] end
+		end
+		extra, shownExtra, desired = 0, 0, ""
+		setStatus("Idle")
+	end
+	refreshHome()
+end)
+
+autoToggle.btn.MouseButton1Click:Connect(function()
+	autoToggle.on = not autoToggle.on
+	refreshToggle(autoToggle)
+	if autoToggle.on and dupeToggle.on then
+		updateAutoStatus()
+	elseif not autoToggle.on then
+		setStatus(dupeToggle.on and "Dupe enabled" or "Idle")
+	end
+end)
+
+addNow.MouseButton1Click:Connect(function()
+	if dupeToggle.on then
+		if addGems() then setStatus("Added " .. commas(getAmount() or 0)) end
+	else
+		setStatus("Turn DUPE GEMS on first")
+	end
+end)
+
+speedBtn.MouseButton1Click:Connect(function()
+	speedIdx = (speedIdx % #speeds) + 1
+	speedBtn.Text = "SPEED " .. speeds[speedIdx] .. "x"
+	updateAutoStatus()
+end)
+amountBox.FocusLost:Connect(updateAutoStatus)
+
+selectBtn.MouseButton1Click:Connect(function()
+	setStatus("Tap your gem counter, then USE THIS")
+	startPicking({ kind = "gem", hint = "Tap your gem counter in the game, then press USE THIS" })
+end)
+
+----------------------------------------------------------------
+-- LUCK pages (crest, summon, egg) with real art slots
+----------------------------------------------------------------
+local luck = {}
+
+local function makeLuckPage(key, tabKey, titleText, descText, toggleName)
+	local page = newPage()
+	pages[tabKey] = page
+	local L = { key = key }
+	luck[key] = L
+
+	local h = label(page, titleText, 0, 22, 17)
+	table.insert(rgbTexts, h)
+	label(page, descText, 22, 16, 12, Color3.fromRGB(170, 150, 255), Enum.Font.Gotham)
+
+	L.t = toggleBtn(page, toggleName, 0, 44, 336, 34)
+	L.selectBtn = button(page, "SELECT ROLL BUTTON", 0, 82, 164, 28, 12)
+	L.testBtn = button(page, "TEST REVEAL", 172, 82, 164, 28, 13)
+	stroke(L.selectBtn, 2, true)
+	stroke(L.testBtn, 2, true)
+
+	for i, slot in ipairs(slotDefs[key]) do
+		local y = 116 + (i - 1) * 30
+		local nm = label(page, slot.name, y, 26, 12, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+		nm.Position = UDim2.fromOffset(0, y)
+		nm.Size = UDim2.fromOffset(150, 26)
+		nm.TextXAlignment = Enum.TextXAlignment.Left
+		local st = label(page, "NOT SET", y, 26, 11, Color3.fromRGB(255, 100, 110), Enum.Font.GothamBold)
+		st.Position = UDim2.fromOffset(150, y)
+		st.Size = UDim2.fromOffset(92, 26)
+		st.TextXAlignment = Enum.TextXAlignment.Left
+		slot.statusLbl = st
+		local pb = button(page, "PICK ART", 244, y, 92, 26, 12)
+		stroke(pb, 2, true)
+		pb.MouseButton1Click:Connect(function()
+			startPicking({
+				kind = "art",
+				slot = slot,
+				hint = "Open the game's menu, tap the real " .. slot.name .. " card, then USE THIS",
+			})
+		end)
+	end
+
+	L.targetLbl = label(page, "Button: not set", 204, 16, 12, Color3.fromRGB(170, 150, 255), Enum.Font.Gotham)
+	L.statusLbl = label(page, "Status: Idle", 222, 18, 14, Color3.fromRGB(110, 220, 150), Enum.Font.Gotham)
+
+	L.t.btn.MouseButton1Click:Connect(function()
+		L.t.on = not L.t.on
+		refreshToggle(L.t)
+		if L.t.on then
+			L.statusLbl.Text = L.gameBtn and "Status: Armed, roll in the game" or "Status: Pick a roll button first"
+			task.spawn(function()
+				scanArt()
+				updateArtLabels()
+			end)
+		else
+			L.statusLbl.Text = "Status: Idle"
+		end
+		refreshHome()
+	end)
+
+	L.testBtn.MouseButton1Click:Connect(function() reveal(key) end)
+
+	L.selectBtn.MouseButton1Click:Connect(function()
+		L.statusLbl.Text = "Status: Tap the game's button, then USE THIS"
+		startPicking({
+			kind = "btn",
+			L = L,
+			hint = "Tap the game's roll button, then press USE THIS (your tap also presses it)",
+		})
+	end)
+
+	return page, L
+end
+
+local _, crestL = makeLuckPage("crest", "CREST", "CREST LUCK", "Roll a crest and get the secret one", "CREST LUCK")
+local _, summonL = makeLuckPage("summon", "SUMMON", "SUMMON LUCK", "Summon and get Soul King + Number One Hero", "SUMMON LUCK")
+local eggPage, eggL = makeLuckPage("egg", "EGG", "EGG LUCK", "Hatch an egg and get the Wish Dragon pet", "EGG LUCK")
+
+-- Egg mode chips
+local modeChips = {}
+local function refreshChips()
+	for m, c in pairs(modeChips) do
+		c.BackgroundColor3 = (m == eggMode) and Color3.fromRGB(60, 120, 200) or Color3.fromRGB(30, 30, 55)
+	end
+end
+for i, m in ipairs({ "NORMAL", "SHINY", "RANDOM" }) do
+	local c = button(eggPage, m, (i - 1) * 114, 176, 108, 24, 13)
+	modeChips[m] = c
+	c.MouseButton1Click:Connect(function()
+		eggMode = m
+		refreshChips()
+	end)
+end
+refreshChips()
+
+-- Slot status text
+updateArtLabels = function()
+	local found = 0
+	for _, slot in ipairs(allSlots) do
+		local txt, col
+		if slot.art then
+			found += 1
+			txt = (slot.how == "picked") and "PICKED" or "AUTO"
+			col = Color3.fromRGB(110, 240, 150)
+		elseif slot.fallback and slotById[slot.fallback].art then
+			txt, col = "NORMAL + GOLD", Color3.fromRGB(255, 230, 120)
+		else
+			txt, col = "NOT SET", Color3.fromRGB(255, 100, 110)
+		end
+		if slot.statusLbl then
+			slot.statusLbl.Text = txt
+			slot.statusLbl.TextColor3 = col
+		end
+	end
+	homeArtLbl.Text = "Real art found: " .. found .. "/" .. #allSlots
+end
+
+scanBtn.MouseButton1Click:Connect(function()
+	if scanning then return end
+	scanBtn.Text = "SCANNING..."
+	task.spawn(function()
+		scanArt()
+		updateArtLabels()
+		scanBtn.Text = "SCAN GAME ART"
+	end)
+end)
+
+-- Hooking the game's roll, summon, or hatch button
+local function hookButton(L, btn)
+	if L.conn then L.conn:Disconnect() end
+	L.gameBtn = btn
+	local last = 0
+	L.conn = btn.Activated:Connect(function()
+		if not L.t.on then return end
+		if os.clock() - last < 1 then return end
+		last = os.clock()
+		task.delay(0.6, function()
+			if L.t.on then reveal(L.key) end
+		end)
+	end)
+	L.targetLbl.Text = "Button: " .. btn.Name
+	if L.t.on then L.statusLbl.Text = "Status: Armed, roll in the game" end
+end
+
+----------------------------------------------------------------
+-- Picking system (tap in the game, see the highlight, press USE THIS)
+----------------------------------------------------------------
+local function openWindow()
+	main.Visible = true
+	uiScale.Scale = baseScale * 0.85
+	TweenService:Create(uiScale, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Scale = baseScale,
+	}):Play()
+end
+
+local pickBar = Instance.new("Frame")
+pickBar.Size = UDim2.fromOffset(380, 92)
+pickBar.AnchorPoint = Vector2.new(0.5, 0)
+pickBar.Position = UDim2.new(0.5, 0, 0, 10)
+pickBar.BackgroundColor3 = Color3.fromRGB(14, 14, 24)
+pickBar.Visible = false
+pickBar.Parent = gui
+corner(pickBar, 14)
+stroke(pickBar, 3, true)
+local pickText = label(pickBar, "", 6, 40, 13, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+pickText.TextWrapped = true
+local useBtn = button(pickBar, "USE THIS", 14, 52, 168, 32, 15)
+useBtn.BackgroundColor3 = Color3.fromRGB(40, 110, 70)
+local cancelBtn = button(pickBar, "CANCEL", 198, 52, 168, 32, 15)
+
+local highlight = Instance.new("Frame")
+highlight.BackgroundTransparency = 1
+highlight.Visible = false
+highlight.ZIndex = 60
+highlight.Parent = gui
+stroke(highlight, 3, true)
+
+local picking = nil
+
+local function endPicking()
+	picking = nil
+	pickBar.Visible = false
+	highlight.Visible = false
+	if not main.Visible then openWindow() end
+end
+
+startPicking = function(spec)
+	picking = spec
+	spec.cand = nil
+	spec.token = (spec.token or 0) + 1
+	pickText.Text = spec.hint
+	pickBar.Visible = true
+	highlight.Visible = false
+	main.Visible = false
+	local mine = picking
+	task.delay(90, function()
+		if picking == mine then endPicking() end
+	end)
+end
+
+local function findNumeric(pos)
+	for _, o in ipairs(playerGui:GetGuiObjectsAtPosition(pos.X, pos.Y)) do
+		if (o:IsA("TextLabel") or o:IsA("TextButton")) and not o:IsDescendantOf(gui) and parseNumber(o.Text) then
+			return o
+		end
+	end
+end
+
+local function findButton(pos)
+	for _, o in ipairs(playerGui:GetGuiObjectsAtPosition(pos.X, pos.Y)) do
+		if not o:IsDescendantOf(gui) then
+			local n, d = o, 0
+			while n and n ~= playerGui and d < 5 do
+				if n:IsA("GuiButton") then return n end
+				n = n.Parent
+				d += 1
+			end
+		end
+	end
+end
+
+local function findCard(pos)
+	local screen = gui.AbsoluteSize
+	for _, o in ipairs(playerGui:GetGuiObjectsAtPosition(pos.X, pos.Y)) do
+		if not o:IsDescendantOf(gui) then
+			local s = o.AbsoluteSize
+			if s.X < screen.X * 0.6 and s.Y < screen.Y * 0.6 and s.X > 8 and s.Y > 8 then
+				return climbCard(o)
+			end
+		end
+	end
+end
+
+local function showHighlight(o)
+	local p, s = o.AbsolutePosition, o.AbsoluteSize
+	highlight.Position = UDim2.fromOffset(p.X, p.Y)
+	highlight.Size = UDim2.fromOffset(s.X, s.Y)
+	highlight.Visible = true
+end
+
+UserInputService.InputBegan:Connect(function(input)
+	if not picking then return end
+	if input.UserInputType ~= Enum.UserInputType.MouseButton1
+		and input.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	local pos = Vector2.new(input.Position.X, input.Position.Y)
+	local inset = GuiService:GetGuiInset()
+
+	local function onBar(p)
+		for _, o in ipairs(playerGui:GetGuiObjectsAtPosition(p.X, p.Y)) do
+			if o:IsDescendantOf(pickBar) then return true end
+		end
+		return false
+	end
+	if onBar(pos) or onBar(pos + inset) then return end
+
+	local finder = findCard
+	if picking.kind == "gem" then finder = findNumeric
+	elseif picking.kind == "btn" then finder = findButton end
+
+	local obj = finder(pos) or finder(pos + inset)
+	if obj then
+		picking.cand = obj
+		showHighlight(obj)
+		pickText.Text = "Selected: " .. obj.Name .. ". Press USE THIS, or tap something else."
+	end
+end)
+
+useBtn.MouseButton1Click:Connect(function()
+	if not picking then return end
+	local spec, obj = picking, picking.cand
+	if not obj or not obj.Parent then
+		pickText.Text = spec.hint
+		return
+	end
+	if spec.kind == "gem" then
+		setTarget(obj)
+		setStatus("Label selected")
+	elseif spec.kind == "btn" then
+		hookButton(spec.L, obj)
+		spec.L.statusLbl.Text = "Status: Button selected"
+	else
+		if capture(spec.slot, obj, "picked") then
+			updateArtLabels()
+		end
+	end
+	endPicking()
+end)
+cancelBtn.MouseButton1Click:Connect(endPicking)
+
+----------------------------------------------------------------
+-- Window open/close, badge, home refresh
+----------------------------------------------------------------
+local function toggleWindow()
+	if main.Visible then main.Visible = false else openWindow() end
+end
+makeDraggable(badge, badge, toggleWindow)
+closeBtn.MouseButton1Click:Connect(function() main.Visible = false end)
+UserInputService.InputBegan:Connect(function(input, processed)
+	if not processed and input.KeyCode == Enum.KeyCode.RightShift then toggleWindow() end
+end)
+
+refreshHome = function()
+	local states = { dupeToggle.on, crestL.t.on, summonL.t.on, eggL.t.on }
+	for i, on in ipairs(states) do
+		statusDots[i].Text = on and "ON" or "OFF"
+		statusDots[i].TextColor3 = on and Color3.fromRGB(110, 240, 150) or Color3.fromRGB(255, 100, 110)
+	end
+end
+
+task.spawn(function()
+	local i = 1
+	while gui.Parent do
+		tipLbl.Text = tips[i]
+		i = (i % #tips) + 1
+		for _ = 1, 8 do
+			if not gui.Parent then return end
+			task.wait(0.5)
+			local t = math.floor(os.clock() - startTime)
+			homeStats.Text = string.format("Uptime %02d:%02d  |  Gems +%s  |  Reveals %d", t // 60, t % 60, commas(session), rolls)
+			gemStats.Text = "Session: +" .. commas(session)
+		end
+	end
+end)
+
+----------------------------------------------------------------
+-- Frame loops
+----------------------------------------------------------------
+RunService:BindToRenderStep("DunkinzGems", Enum.RenderPriority.Last.Value, function(dt)
+	if dupeToggle.on and #targets > 0 then
+		shownExtra += (extra - shownExtra) * math.min(1, dt * 5)
+		if extra - shownExtra < 1 then shownExtra = extra end
+		desired = fmt(base + shownExtra)
+		applyText(desired)
+	end
+end)
+
+RunService.Heartbeat:Connect(function(dt)
+	local t = os.clock()
+	local hue = (t * 0.25) % 1
+	local c = Color3.fromHSV(hue, 0.75, 1)
+	for i = #rgbStrokes, 1, -1 do
+		local s = rgbStrokes[i]
+		if s.Parent then s.Color = c else table.remove(rgbStrokes, i) end
+	end
+	for i = #rgbTexts, 1, -1 do
+		local l = rgbTexts[i]
+		if l.Parent then l.TextColor3 = c else table.remove(rgbTexts, i) end
+	end
+	local onColor = Color3.fromHSV(hue, 0.6, 0.75)
+	for _, tg in ipairs(toggles) do
+		if tg.on then tg.btn.BackgroundColor3 = onColor end
+	end
+	for k, b in pairs(tabBtns) do
+		b.BackgroundColor3 = (k == selectedTab) and Color3.fromHSV(hue, 0.55, 0.6) or Color3.fromRGB(30, 30, 55)
+	end
+	titleGrad.Offset = Vector2.new(math.sin(t * 1.2) * 0.5, 0)
+
+	if dupeToggle.on and #targets > 0 and desired ~= "" then applyText(desired) end
+
+	if dupeToggle.on and autoToggle.on and #targets > 0 then
+		local interval = 1 / speeds[speedIdx]
+		tickTimer += dt
+		if tickTimer >= interval then
+			tickTimer -= interval
+			addGems()
+		end
+		tickFill.Size = UDim2.new(math.clamp(tickTimer / interval, 0, 1), 0, 1, 0)
+	else
+		tickTimer = 0
+		tickFill.Size = UDim2.new(0, 0, 1, 0)
+	end
+end)
+
+----------------------------------------------------------------
+-- Loading screen (small window), then the hub opens
+----------------------------------------------------------------
+local function runLoader()
+	local box = Instance.new("Frame")
+	box.Size = UDim2.fromOffset(300, 180)
+	box.AnchorPoint = Vector2.new(0.5, 0.5)
+	box.Position = UDim2.fromScale(0.5, 0.5)
+	box.BackgroundColor3 = Color3.new(1, 1, 1)
+	box.BorderSizePixel = 0
+	box.Parent = gui
+	corner(box, 16)
+	stroke(box, 3, true)
+	local g = Instance.new("UIGradient")
+	g.Rotation = 90
+	g.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(12, 12, 28)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(40, 16, 66)),
+	})
+	g.Parent = box
+
+	local spin = Instance.new("Frame")
+	spin.Size = UDim2.fromOffset(21, 21)
+	spin.AnchorPoint = Vector2.new(0.5, 0.5)
+	spin.Position = UDim2.fromOffset(150, 30)
+	spin.BackgroundTransparency = 1
+	spin.Parent = box
+	sprite(spin, starRows, starColor, 3, 0, 0)
+	TweenService:Create(spin, TweenInfo.new(2, Enum.EasingStyle.Linear, Enum.EasingDirection.In, -1), {
+		Rotation = 360,
+	}):Play()
+
+	local lt = label(box, "DUNKINZHUB", 46, 30, 24, nil, Enum.Font.GothamBlack)
+	table.insert(rgbTexts, lt)
+	local stat = label(box, "Starting...", 82, 18, 13, Color3.fromRGB(190, 170, 255), Enum.Font.Gotham)
+
+	local barBack = Instance.new("Frame")
+	barBack.Size = UDim2.fromOffset(240, 10)
+	barBack.AnchorPoint = Vector2.new(0.5, 0)
+	barBack.Position = UDim2.fromOffset(150, 108)
+	barBack.BackgroundColor3 = Color3.fromRGB(30, 30, 55)
+	barBack.BorderSizePixel = 0
+	barBack.Parent = box
+	corner(barBack, 5)
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.fromScale(0, 1)
+	fill.BackgroundColor3 = Color3.fromRGB(255, 120, 200)
+	fill.BorderSizePixel = 0
+	fill.Parent = barBack
+	corner(fill, 5)
+	local fg = Instance.new("UIGradient")
+	fg.Color = ColorSequence.new({
+		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 80, 160)),
+		ColorSequenceKeypoint.new(1, Color3.fromRGB(120, 200, 255)),
+	})
+	fg.Parent = fill
+
+	local pct = label(box, "0%", 122, 16, 12, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+	local cr = label(box, "MADE BY DUNKINZSCRIPT", 150, 20, 13, nil, Enum.Font.GothamBlack)
+	table.insert(rgbTexts, cr)
+
+	local steps = {
+		"Injecting modules...",
+		"Loading Gems module...",
+		"Scanning game art...",
+		"Building interface...",
+		"Ready!",
+	}
+	task.spawn(function()
+		scanArt()
+		updateArtLabels()
+	end)
+	for i, text in ipairs(steps) do
+		stat.Text = text
+		pct.Text = math.floor(i / #steps * 100) .. "%"
+		TweenService:Create(fill, TweenInfo.new(0.7), { Size = UDim2.fromScale(i / #steps, 1) }):Play()
+		task.wait(0.8)
+	end
+	task.wait(0.3)
+	box:Destroy()
+end
+
+showPage("HOME")
+refreshHome()
+updateArtLabels()
+task.spawn(function()
+	runLoader()
+	badge.Visible = true
+	openWindow()
+end)
